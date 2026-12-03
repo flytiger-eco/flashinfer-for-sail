@@ -162,13 +162,20 @@ jobs:
                     or Version(metadata["Version"]) != expected_version
                 ):
                     raise SystemExit("Wheel metadata does not match the source project")
+                jit_config = "flashinfer/jit/cpp_ext.py"
+                compiler_config = Path(jit_config).read_bytes()
                 required = {
+                    jit_config,
                     "flashinfer/data/cutlass/include/cutlass/cutlass.h",
                     "flashinfer/data/csrc/sampling.cu",
                     "flashinfer/data/include/flashinfer/attention/prefill.cuh",
                 }
+                if b"flashinfer/ppu_cccl_compat.cuh" in compiler_config:
+                    required.add("flashinfer/data/include/flashinfer/ppu_cccl_compat.cuh")
                 if missing := required - names:
                     raise SystemExit(f"Missing wheel contents: {sorted(missing)}")
+                if archive.read(jit_config) != compiler_config:
+                    raise SystemExit("Wheel JIT compiler configuration differs from the converted source")
                 if any(name.startswith("flashinfer/data/sailify/") for name in names):
                     raise SystemExit("CUDA wheel unexpectedly contains Sailify data")
                 compiled = [

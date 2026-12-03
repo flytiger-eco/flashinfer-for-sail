@@ -9,6 +9,7 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 from zipfile import ZipFile
 
@@ -48,6 +49,15 @@ class RestoreConfigTests(unittest.TestCase):
             "build_utils.py": 'CONFIG = "ci/cuda-versions.json"\n',
             "ci/cuda-versions.json": '{"dependency_policy": {}}\n',
             "flashinfer/jit/core.py": 'COMPILER = "nvcc"\n',
+            cudafy.CPP_EXT: (
+                "import os\n\n"
+                "def build_cuda_cflags():\n"
+                '    cuda_cflags = ["$common_cflags", "-std=c++17"]\n'
+                '    env_extra_cuda_cflags = parse_env_flags("FLASHINFER_EXTRA_CUDAFLAGS")\n'
+                "    if env_extra_cuda_cflags is not None:\n"
+                "        cuda_cflags += env_extra_cuda_cflags\n"
+                "    return cuda_cflags\n"
+            ),
         }
         self.commit = "a" * 40
         self.tree = {filename: ("100644", "b" * 40) for filename in self.files}
@@ -126,6 +136,72 @@ class RestoreConfigTests(unittest.TestCase):
         namespace = {}
         exec(detector.read_text(), namespace)
         self.assertIsNone(namespace["ppu_sdk_root"]())
+
+    def write_fork_cccl_support(self, *, public_flags=True):
+        header = self.source / "include" / cudafy.PPU_CCCL_HEADER
+        header.parent.mkdir(parents=True)
+        header.write_text("// compatibility header\n")
+        compiler = self.source / cudafy.CPP_EXT
+        compiler.parent.mkdir(parents=True)
+        compiler.write_text('NATIVE_COMPILER = "hgcc"\n')
+        module = compiler if public_flags else compiler.with_name("sampling.py")
+        with module.open("a") as output:
+            output.write(f'COMPAT = "{cudafy.PPU_CCCL_HEADER}"\n')
+        return header
+
+    def test_restores_cuda_compiler_and_keeps_persona_compatibility(self):
+        header = self.write_fork_cccl_support()
+        self.restore()
+        content = (self.source / cudafy.CPP_EXT).read_text()
+        self.assertIn("-std=c++17", content)
+        self.assertNotIn("hgcc", content)
+        self.assertTrue(header.is_file())
+        namespace = {
+            "jit_env": SimpleNamespace(FLASHINFER_INCLUDE_DIR=self.source / "include"),
+            "parse_env_flags": lambda _: ["-DUSER_FLAG"],
+        }
+        exec(content, namespace)
+        build_flags = namespace["build_cuda_cflags"]
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(
+                build_flags(), ["$common_cflags", "-std=c++17", "-DUSER_FLAG"]
+            )
+        with patch.dict(os.environ, {"PPU_SDK": "/usr/local/PPU_SDK"}, clear=True):
+            self.assertEqual(
+                build_flags(),
+                [
+                    "$common_cflags",
+                    "-std=c++17",
+                    "-DFLASHINFER_PPU_BUILD=1",
+                    "-include",
+                    str(header),
+                    "-DUSER_FLAG",
+                ],
+            )
+
+    def test_legacy_module_compatibility_does_not_add_common_flags(self):
+        self.write_fork_cccl_support(public_flags=False)
+        self.restore()
+        self.assertEqual(
+            (self.source / cudafy.CPP_EXT).read_text(), self.files[cudafy.CPP_EXT]
+        )
+        self.assertIn(
+            cudafy.PPU_CCCL_HEADER,
+            (self.source / "flashinfer/jit/sampling.py").read_text(),
+        )
+
+    def test_fails_if_source_compat_header_is_missing(self):
+        self.write_fork_cccl_support().unlink()
+        with self.assertRaisesRegex(SystemExit, "缺少 PPU CCCL 兼容头"):
+            self.restore()
+        self.assertFalse((self.source / "pyproject.toml").exists())
+
+    def test_fails_if_upstream_insertion_anchor_changes(self):
+        self.write_fork_cccl_support()
+        self.files[cudafy.CPP_EXT] = "def build_cuda_cflags():\n    return []\n"
+        with self.assertRaisesRegex(SystemExit, "中保留 PPU CCCL 兼容参数"):
+            self.restore()
+        self.assertFalse((self.source / "pyproject.toml").exists())
 
     def test_version_mismatch_leaves_source_untouched(self):
         with self.assertRaisesRegex(SystemExit, "不一致"):
@@ -299,6 +375,9 @@ class WheelValidationTests(unittest.TestCase):
             '[project]\nname = "flashinfer-python"\n'
         )
         (self.root / "version.txt").write_text("0.7.1\n")
+        self.compiler = self.root / cudafy.CPP_EXT
+        self.compiler.parent.mkdir(parents=True)
+        self.compiler.write_text('COMPILER = "nvcc"\n')
         workflow = (
             SCRIPT.parent.parent / ".github/workflows/flashinfer-cudafy-upload-tmp.yaml"
         )
@@ -308,7 +387,7 @@ class WheelValidationTests(unittest.TestCase):
         self.assertEqual(len(blocks), 2)
         self.validator = textwrap.dedent(blocks[1])
 
-    def validate(self, extra_files):
+    def validate(self, extra_files, *, compiler_config=None):
         # 执行工作流原有校验代码，使用真实 ZIP 结构而不模拟归档读取。
         with ZipFile(self.wheel, "w") as archive:
             archive.writestr(
@@ -316,6 +395,9 @@ class WheelValidationTests(unittest.TestCase):
                 "Name: flashinfer-python\nVersion: 0.7.1\n",
             )
             archive.writestr("flashinfer/_build_meta.py", self.commit)
+            if compiler_config is None:
+                compiler_config = self.compiler.read_bytes()
+            archive.writestr(cudafy.CPP_EXT, compiler_config)
             for name in (
                 "flashinfer/data/cutlass/include/cutlass/cutlass.h",
                 "flashinfer/data/csrc/sampling.cu",
@@ -340,6 +422,20 @@ class WheelValidationTests(unittest.TestCase):
             ]
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_requires_compat_header_when_compiler_references_it(self):
+        self.compiler.write_text(f'COMPAT = "{cudafy.PPU_CCCL_HEADER}"\n')
+        header = f"flashinfer/data/include/{cudafy.PPU_CCCL_HEADER}"
+        missing = self.validate([])
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn(header, missing.stderr)
+        present = self.validate([header])
+        self.assertEqual(present.returncode, 0, present.stderr)
+
+    def test_rejects_compiler_config_replaced_during_packaging(self):
+        result = self.validate([], compiler_config=b"stale compiler configuration\n")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("JIT compiler configuration differs", result.stderr)
 
     def test_still_rejects_binaries_and_aot_data(self):
         names = [
