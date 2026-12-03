@@ -11,6 +11,8 @@ import tomllib
 from pathlib import Path
 
 UPSTREAM_REPO = "https://github.com/flashinfer-ai/flashinfer.git"
+CPP_EXT = "flashinfer/jit/cpp_ext.py"
+PPU_CCCL_HEADER = "flashinfer/ppu_cccl_compat.cuh"
 # 只还原构建基础设施，不覆盖 fork 的算子、内核和 Python API。
 CONFIG_FILES = (
     ".gitmodules",
@@ -23,7 +25,7 @@ CONFIG_FILES = (
     "flashinfer/compilation_context.py",
     "flashinfer/aot.py",
     "flashinfer/jit/core.py",
-    "flashinfer/jit/cpp_ext.py",
+    CPP_EXT,
     "flashinfer/jit/env.py",
     "flashinfer/jit/attention/modules.py",
 )
@@ -86,6 +88,24 @@ def restore_config(source: Path, upstream: Path, revision: str, version: str) ->
         if filename.endswith(".py"):
             compile(content, filename, "exec")
         converted[safe_path(source, filename)] = content
+
+    cpp_ext = safe_path(source, CPP_EXT)
+    if cpp_ext.is_file() and PPU_CCCL_HEADER in cpp_ext.read_text():
+        if not safe_path(source, f"include/{PPU_CCCL_HEADER}").is_file():
+            raise SystemExit(f"源码缺少 PPU CCCL 兼容头：{PPU_CCCL_HEADER}")
+        anchor = '    env_extra_cuda_cflags = parse_env_flags("FLASHINFER_EXTRA_CUDAFLAGS")\n'
+        if cpp_ext not in converted or converted[cpp_ext].count(anchor) != 1:
+            raise SystemExit(f"无法在官方 {CPP_EXT} 中保留 PPU CCCL 兼容参数")
+        flags = (
+            '    if "PPU_SDK" in os.environ:\n'
+            "        cuda_cflags += [\n"
+            '            "-DFLASHINFER_PPU_BUILD=1",\n'
+            '            "-include",\n'
+            f'            str(jit_env.FLASHINFER_INCLUDE_DIR / "{PPU_CCCL_HEADER}"),\n'
+            "        ]\n\n"
+        )
+        converted[cpp_ext] = converted[cpp_ext].replace(anchor, flags + anchor)
+        compile(converted[cpp_ext], CPP_EXT, "exec")
 
     project = tomllib.loads(converted[source / "pyproject.toml"])
     modules = configparser.ConfigParser(interpolation=None)
